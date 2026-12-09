@@ -1,0 +1,355 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.4" snapToGrid="false">
+  <code><![CDATA[
+;; Simulasi kawanan burung
+;; Aturan utama: separation, alignment, cohesion
+
+breed [birds bird]
+breed [hawks hawk]
+
+globals [
+  roost-x roost-y roost-t   ;; Titik tarik yang bergerak pelan
+  trails-prev               ;; Status switch jejak pada tick sebelumnya
+]
+
+birds-own [
+  new-heading     ;; Arah terbang baru yang akan digunakan burung
+  turn-rate       ;; Besar putaran yang dihaluskan (derajat/tick)
+  spd             ;; Kecepatan aktual
+  target-speed    ;; Kecepatan yang ingin dicapai burung.
+  speed-factor    ;; Faktor variasi kecepatan individu (0,92–1,08)
+]
+
+hawks-own [ cooldown ]
+
+;; Setup
+to setup
+  clear-all
+  set roost-t 0
+  update-roost
+  set trails-prev trails?
+  ask patches [ set pcolor scale-color orange pycor 230 -170 ]
+  create-birds num-birds [ init-bird ]
+  reset-ticks
+end
+
+to init-bird
+  set shape "default"
+  set size 1.6
+  set color black
+  setxy (roost-x + random-normal 0 18) (roost-y + random-normal 0 18)
+  set heading random-normal 90 50
+  set speed-factor 0.92 + random-float 0.16
+  set spd flight-speed * speed-factor
+  set target-speed spd
+  set turn-rate 0
+  set new-heading heading
+  pen-up
+end
+
+;; Loop utama
+to go
+  ;; Menyesuaikan parameter
+  update-roost
+  adjust-population
+  manage-hawk
+  if trails-prev and not trails? [ clear-drawing ]
+  set trails-prev trails?
+  ask birds [ compute-steering ] ;; Memerintahkan seluruh burung menjalankan prosedur compute-steering
+  ask birds [ move-bird ]
+  ask hawks [ move-hawk ]
+  tick
+end
+
+;; Jumlah burung dapat diubah saat simulasi berjalan
+to adjust-population
+  let diff num-birds - count birds
+  if diff > 0 [ create-birds diff [ init-bird ] ]
+  if diff < 0 [ ask n-of (- diff) birds [ die ] ]
+end
+
+;; Mengatur pergerakan titik roost menggunakan lintasan Lissajous
+to update-roost
+  set roost-t roost-t + 1
+  set roost-x 0.6 * max-pxcor * sin (0.7 * roost-t)
+  set roost-y 0.5 * max-pycor * sin (1.1 * roost-t + 60)
+end
+
+;; Perilaku burung
+to compute-steering
+  ;; 1. Tetangga: Dalam radius + dalam sudut pandang
+  let nbrs other birds in-cone vision-radius vision-angle
+  let k count nbrs
+  ;; 2. Interaksi topologis: Membatasi hanya N tetangga terdekat
+  if k > max-neighbors [
+    set nbrs min-n-of max-neighbors nbrs [ distance myself ]
+    set k max-neighbors
+  ]
+
+  ;; Menentukan vektor arah awal
+  let vx sin heading
+  let vy cos heading
+  let tgt flight-speed * speed-factor
+
+  ;; Menghitung separation, alignment, dan cohesion
+  if k > 0 [
+    let sx 0
+    let sy 0
+    let ax 0
+    let ay 0
+    let cx 0
+    let cy 0
+    let sp 0
+    ask nbrs [
+      let d distance myself
+      ;; Alignment: Menyamakan arah dan kecepatan dengan tetangga
+      set ax ax + sin heading
+      set ay ay + cos heading
+      set sp sp + spd
+      ;; Menghitung jarak dan arah relatif
+      if d > 0.001 [
+        let a towards myself
+        ;; Separation: Menghindari tabrakan dengan menjauh
+        if d < separation-radius [
+          let w (separation-radius - d) / separation-radius
+          set sx sx + w * sin a
+          set sy sy + w * cos a
+        ]
+        ;; Cohesion: Mendekati pusat massa lokal
+        set cx cx - d * sin a
+        set cy cy - d * cos a
+      ]
+    ]
+    ;; Membatasi kekuatan separation agar tidak "meledak" saat padat
+    let sm sqrt (sx * sx + sy * sy)
+    if sm > 1 [
+      set sx sx / sm
+      set sy sy / sm
+    ]
+    set vx vx + separation * sx + alignment * (ax / k) + cohesion * ((cx / k) / vision-radius)
+    set vy vy + separation * sy + alignment * (ay / k) + cohesion * ((cy / k) / vision-radius)
+    ;; Penyesuaian kecepatan dengan tetangga
+    set tgt (0.7 * tgt) + (0.3 * (sp / k))
+  ]
+
+  ;; 3. Roost: Tarikan lemah, burung terisolasi mencari kawanan
+  let rmul 1 ;; Pengali kekuatan tarikan
+  if k = 0 [ set rmul 3 ]
+  let rd distancexy roost-x roost-y
+  if rd > 0.5 [
+    let ra towardsxy roost-x roost-y
+    let rw roost-pull * (min list 1 (rd / 40)) * rmul
+    set vx vx + rw * sin ra
+    set vy vy + rw * cos ra
+  ]
+
+  ;; 4. Predator: Menghindar + panik
+  let panic 0
+  if any? hawks [
+    let h min-one-of hawks [ distance myself ]
+    let hawk-dist distance h
+    if hawk-dist < fear-radius and hawk-dist > 0.001 [
+      set panic 1 - (hawk-dist / fear-radius) ;; Menghitung tingkat kepanikan berdasarkan jarak elang
+      let fa (towards h) + 180 ;; Menghitung arah untuk menghindar
+      set vx vx + 4 * panic * sin fa
+      set vy vy + 4 * panic * cos fa
+    ]
+  ]
+
+  ;; 5. Noise individual
+  set vx vx + random-normal 0 noise
+  set vy vy + random-normal 0 noise
+
+  ;; 6. Arah yang diinginkan -> putaran dibatasi & dihaluskan
+  let desired heading
+  if ((abs vx) + (abs vy)) > 0.0001 [ set desired atan vx vy ]
+  let mt max-turn * (1 + 0.5 * panic) ;; Saat panik bisa belok lebih tajam
+  let wanted subtract-headings desired heading
+  set turn-rate (0.5 * turn-rate) + (0.5 * wanted) ;; Smoothing -> kurangi osilasi
+  set turn-rate max list (- mt) (min list mt turn-rate)
+  set new-heading heading + turn-rate
+
+  ;; 7. Kecepatan: Melambat saat belok tajam, ngebut saat panik
+  set target-speed tgt * (1 - 0.25 * ((abs turn-rate) / max-turn)) * (1 + 0.3 * panic)
+end
+
+;; Pergerakan burung
+to move-bird
+  set heading new-heading
+  set spd spd + 0.25 * (target-speed - spd)
+  ifelse trails? [ pen-down ] [ pen-up ]
+  fd spd
+end
+
+;; Predator
+to manage-hawk
+  if predator? and not any? hawks [
+    create-hawks 1 [
+      set shape "default"
+      set size 4
+      set color red
+      set cooldown 0
+      setxy random-xcor random-ycor
+      pen-up
+    ]
+  ]
+  if (not predator?) and any? hawks [ ask hawks [ die ] ]
+end
+
+;; Pergerakan predator
+to move-hawk
+  let prey min-one-of birds [ distance myself ]
+  ifelse cooldown > 0 [
+    ;; Setelah menyerang, elang terbang lurus dulu lalu berputar kembali
+    set cooldown cooldown - 1
+    turn-hawk (heading + random-normal 0 4)
+  ] [
+    ifelse prey = nobody [
+      ;; Jika elang berjarak lebih dari 1 patch dari roost, ubah arah
+      if distancexy roost-x roost-y > 1 [ turn-hawk (towardsxy roost-x roost-y) ]
+    ] [
+      let prey-dist distance prey
+      ifelse prey-dist < 70 [
+        if prey-dist > 0.001 [ turn-hawk (towards prey) ]
+        if prey-dist < 3 [ set cooldown 90 + random 60 ]
+      ] [
+        if distancexy roost-x roost-y > 1 [ turn-hawk (towardsxy roost-x roost-y) ]
+      ]
+    ]
+  ]
+  fd flight-speed * 1.35
+end
+
+;; Mengatur belokan elang
+to turn-hawk [h]
+  let t subtract-headings h heading
+  set t max list (- 4) (min list 4 t)
+  rt t
+end
+
+;; Reporter
+to-report fear-radius
+  report 20
+end
+
+;; Polarisasi: 1 = semua burung searah, mendekati 0 = arah acak
+to-report polarisation
+  if not any? birds [ report 0 ]
+  let sx sum [ sin heading ] of birds
+  let sy sum [ cos heading ] of birds
+  report sqrt (sx * sx + sy * sy) / count birds
+end
+
+;; Statistik
+
+;; Kecepatan terbang rata-rata seluruh burung (patch/tick)
+to-report mean-speed
+  if not any? birds [ report 0 ]
+  report mean [ spd ] of birds
+end
+
+;; Besar belokan rata-rata (derajat/tick): Ukuran seberapa "aktif" kawanan bermanuver
+to-report mean-turn
+  if not any? birds [ report 0 ]
+  report mean [ abs turn-rate ] of birds
+end
+
+;; Jarak rata-rata ke tetangga terdekat (patch): Ukuran kerapatan kawanan
+to-report mean-nn-distance
+  if count birds < 2 [ report 0 ]
+  let sample birds with [ who mod 10 = 0 ]
+  if not any? sample [ report 0 ]
+  report mean [ min [ distance myself ] of other birds ] of sample
+end
+
+;; Jumlah burung yang berada dalam jangkauan ketakutan elang
+to-report threatened-count
+  if not any? hawks [ report 0 ]
+  report count birds with [ any? hawks with [ distance myself < fear-radius ] ]
+end]]></code>
+  <widgets>
+    <view x="250" wrappingAllowedX="true" y="10" frameRate="30.0" minPycor="-80" height="647" showTickCounter="true" patchSize="4.0" fontSize="10" wrappingAllowedY="true" width="648" tickCounterLabel="ticks" maxPycor="80" updateMode="1" maxPxcor="80" minPxcor="-80"></view>
+    <button x="10" y="10" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="105" display="Setup">setup</button>
+    <button x="125" actionKey="G" y="10" height="40" disableUntilTicks="true" forever="true" kind="Observer" width="105" display="Go / Stop">go</button>
+    <slider x="10" step="50" y="57" max="3000" width="220" display="num-birds" height="50" min="100" direction="Horizontal" default="1000.0" variable="num-birds" units="burung"></slider>
+    <slider x="10" step="0.05" y="112" max="2.5" width="220" display="flight-speed" height="50" min="0.2" direction="Horizontal" default="0.9" variable="flight-speed" units="patch/tick"></slider>
+    <slider x="10" step="0.5" y="167" max="20" width="220" display="vision-radius" height="50" min="2" direction="Horizontal" default="7.0" variable="vision-radius" units="patch"></slider>
+    <slider x="10" step="0.1" y="222" max="6" width="220" display="separation-radius" height="50" min="0.5" direction="Horizontal" default="1.6" variable="separation-radius" units="patch"></slider>
+    <slider x="10" step="10" y="277" max="360" width="220" display="vision-angle" height="50" min="60" direction="Horizontal" default="270.0" variable="vision-angle" units="derajat"></slider>
+    <slider x="10" step="1" y="332" max="20" width="220" display="max-neighbors" height="50" min="3" direction="Horizontal" default="7.0" variable="max-neighbors" units="tetangga"></slider>
+    <slider x="10" step="0.1" y="387" max="5" width="220" display="separation" height="50" min="0" direction="Horizontal" default="2.5" variable="separation"></slider>
+    <slider x="10" step="0.1" y="442" max="5" width="220" display="alignment" height="50" min="0" direction="Horizontal" default="1.4" variable="alignment"></slider>
+    <slider x="10" step="0.1" y="497" max="5" width="220" display="cohesion" height="50" min="0" direction="Horizontal" default="0.9" variable="cohesion"></slider>
+    <slider x="10" step="0.5" y="552" max="30" width="220" display="max-turn" height="50" min="1" direction="Horizontal" default="7.0" variable="max-turn" units="deg/tick"></slider>
+    <slider x="10" step="0.01" y="607" max="1" width="220" display="noise" height="50" min="0" direction="Horizontal" default="0.12" variable="noise"></slider>
+    <slider x="10" step="0.01" y="662" max="1" width="220" display="roost-pull" height="50" min="0" direction="Horizontal" default="0.25" variable="roost-pull"></slider>
+    <switch x="10" y="717" height="40" on="false" variable="trails?" width="220" display="trails?"></switch>
+    <switch x="10" y="762" height="40" on="false" variable="predator?" width="220" display="predator?"></switch>
+    <button x="10" y="807" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="220" display="Hapus Jejak">clear-drawing</button>
+    <monitor x="10" precision="0" y="859" height="60" fontSize="11" width="105" display="Burung">count birds</monitor>
+    <monitor x="125" precision="3" y="859" height="60" fontSize="11" width="105" display="Polarisasi">polarisation</monitor>
+    <monitor x="10" precision="3" y="929" height="60" fontSize="11" width="105" display="Kecepatan rata2">mean-speed</monitor>
+    <monitor x="125" precision="3" y="929" height="60" fontSize="11" width="105" display="Jarak tetangga">mean-nn-distance</monitor>
+    <monitor x="10" precision="2" y="999" height="60" fontSize="11" width="105" display="Belokan rata2">mean-turn</monitor>
+    <monitor x="125" precision="0" y="999" height="60" fontSize="11" width="105" display="Burung terancam">threatened-count</monitor>
+    <plot x="915" autoPlotX="true" yMax="1.0" autoPlotY="true" yAxis="polarisasi" y="10" xMin="0.0" height="210" legend="false" xMax="10.0" yMin="0.0" width="320" xAxis="tick" display="Polarisasi">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="polarisasi" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot polarisation</update>
+      </pen>
+    </plot>
+    <plot x="915" autoPlotX="true" yMax="1.0" autoPlotY="true" yAxis="patch/tick" y="230" xMin="0.0" height="210" legend="false" xMax="10.0" yMin="0.0" width="320" xAxis="tick" display="Kecepatan rata-rata">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="kecepatan" color="-13345367" legend="true">
+        <setup></setup>
+        <update>plot mean-speed</update>
+      </pen>
+    </plot>
+    <plot x="915" autoPlotX="true" yMax="1.0" autoPlotY="true" yAxis="patch" y="450" xMin="0.0" height="210" legend="false" xMax="10.0" yMin="0.0" width="320" xAxis="tick" display="Jarak tetangga terdekat">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="jarak" color="-2674135" legend="true">
+        <setup></setup>
+        <update>plot mean-nn-distance</update>
+      </pen>
+    </plot>
+  </widgets>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup repeat 75 [ go ]</previewCommands>
+</model>
